@@ -7,7 +7,9 @@ Homebrew casks for apps by Kairos.
 Native clipboard history, screenshot annotator, scrolling capture and auto-zoom screen recorder for macOS (Apple Silicon, macOS 14+).
 
 ```bash
-brew install --cask k7airos/tap/pasteplus
+brew tap k7airos/tap
+brew trust k7airos/tap   # Homebrew asks you to trust third-party taps once
+brew install --cask pasteplus
 ```
 
 The app updates itself through Sparkle (`auto_updates true`); this cask is bumped when a new version is released.
