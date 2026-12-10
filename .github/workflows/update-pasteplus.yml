@@ -1,0 +1,182 @@
+name: Update PastePlus cask
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * *" # 每天 UTC 03:23
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-cask:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Read current cask version
+        id: current
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(ruby -e 't=File.read("Casks/pasteplus.rb"); v=t[/^\s*version\s+"([^"]+)"/, 1]; abort("no version line") if v.nil?; print v')"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest stable macOS release
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # `/releases/latest` can return a `windows-v*` release or a beta, and
+          # releases are not always published in version order. Select the
+          # highest stable macOS version (tag exactly vX.Y.Z) instead.
+          json="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            'https://api.github.com/repos/k7airos/PastePlus/releases?per_page=50')"
+
+          candidates="$(echo "$json" | jq -r '
+            .[]
+            | select(.draft == false)
+            | select(.prerelease == false)
+            | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            | .tag_name
+          ')"
+          if [ -z "$candidates" ]; then
+            echo "No stable macOS release (tag vX.Y.Z) found" >&2
+            exit 1
+          fi
+
+          tag="v$(printf '%s\n' "$candidates" | sed 's/^v//' | sort -V | tail -n 1)"
+          release="$(echo "$json" | jq -c --arg ts "$tag" '
+            [ .[] | select(.tag_name == $ts) ][0]
+          ')"
+
+          semver="${tag#v}"
+          dmg_name="$(echo "$release" | jq -r --arg prefix "PastePlus-${semver}-" '
+            .assets[].name | select(startswith($prefix) and endswith(".dmg"))
+          ' | head -n 1)"
+          if [ -z "$dmg_name" ]; then
+            echo "No PastePlus-${semver}-<build>.dmg asset in ${tag}" >&2
+            exit 1
+          fi
+
+          build="${dmg_name#"PastePlus-${semver}-"}"
+          build="${build%".dmg"}"
+          case "$build" in
+            "" | *[!0-9]*)
+              echo "Unexpected build number in asset name: $dmg_name" >&2
+              exit 1
+              ;;
+          esac
+
+          dmg_url="$(echo "$release" | jq -r --arg name "$dmg_name" '
+            .assets[] | select(.name == $name) | .browser_download_url
+          ')"
+
+          {
+            echo "tag=$tag"
+            echo "semver=$semver"
+            echo "build=$build"
+            echo "dmg_name=$dmg_name"
+            echo "dmg_url=$dmg_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compare versions
+        id: compare
+        shell: bash
+        env:
+          CURRENT: ${{ steps.current.outputs.version }}
+          LATEST_SEMVER: ${{ steps.release.outputs.semver }}
+          LATEST_BUILD: ${{ steps.release.outputs.build }}
+        run: |
+          set -euo pipefail
+          current_semver="${CURRENT%%,*}"
+          current_build="${CURRENT#*,}"
+
+          case "$current_build" in
+            "" | *[!0-9]*)
+              echo "Unexpected current version in Casks/pasteplus.rb: $CURRENT" >&2
+              exit 1
+              ;;
+          esac
+
+          # Only update when upstream is strictly newer; never downgrade.
+          if [ "$current_semver" = "$LATEST_SEMVER" ]; then
+            if [ "$current_build" -ge "$LATEST_BUILD" ]; then
+              update_needed=false
+            else
+              update_needed=true
+            fi
+          elif [ "$(printf '%s\n%s\n' "$current_semver" "$LATEST_SEMVER" | sort -V | tail -n 1)" = "$LATEST_SEMVER" ]; then
+            update_needed=true
+          else
+            update_needed=false
+          fi
+
+          echo "update_needed=$update_needed" >> "$GITHUB_OUTPUT"
+
+      - name: Download dmg and calculate sha256
+        if: steps.compare.outputs.update_needed == 'true'
+        id: sha
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          curl -fsSL -L "${{ steps.release.outputs.dmg_url }}" -o "$tmpdir/pasteplus.dmg"
+          sha256="$(shasum -a 256 "$tmpdir/pasteplus.dmg" | awk '{print $1}')"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Update cask file
+        if: steps.compare.outputs.update_needed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+
+          path = Path("Casks/pasteplus.rb")
+          text = path.read_text()
+
+          version = os.environ["VERSION"]
+          sha256 = os.environ["SHA256"]
+
+          text, version_hits = re.subn(
+              r'^\s*version\s+".*"$', f'  version "{version}"', text, flags=re.M
+          )
+          text, sha_hits = re.subn(
+              r'^\s*sha256\s+".*"$', f'  sha256 "{sha256}"', text, flags=re.M
+          )
+
+          if version_hits != 1 or sha_hits != 1:
+              raise SystemExit(
+                  f"expected one version and one sha256 line, got {version_hits} and {sha_hits}"
+              )
+
+          path.write_text(text)
+          PY
+        env:
+          VERSION: ${{ steps.release.outputs.semver }},${{ steps.release.outputs.build }}
+          SHA256: ${{ steps.sha.outputs.sha256 }}
+
+      - name: Create pull request
+        if: steps.compare.outputs.update_needed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/update-pasteplus-cask
+          commit-message: "pasteplus ${{ steps.release.outputs.semver }},${{ steps.release.outputs.build }}"
+          title: "pasteplus ${{ steps.release.outputs.semver }},${{ steps.release.outputs.build }}"
+          body: |
+            Automated update from upstream GitHub release.
+
+            - Release: `${{ steps.release.outputs.tag }}`
+            - Asset: `${{ steps.release.outputs.dmg_url }}`
+            - SHA256: `${{ steps.sha.outputs.sha256 }}`
+          labels: automated, homebrew, cask
+          delete-branch: true
