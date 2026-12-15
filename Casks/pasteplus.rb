@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 cask "pasteplus" do
-  version "0.26.1,342"
-  sha256 "de5c5232606de45c2ca8d6368bd2c7314c69f8c2175b9e5fb29c886ba13143ba"
+  version "0.26.3,346"
+  sha256 "ee0429beee27eb94a007497edf9f87af5e50210694d86a5ed490d5272cf2795b"
 
   url "https://github.com/k7airos/PastePlus/releases/download/v#{version.csv.first}/PastePlus-#{version.csv.first}-#{version.csv.second}.dmg"
   name "PastePlus"
